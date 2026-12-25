@@ -64,16 +64,23 @@ GET  /              System info
 ## Usage
 
 ```bash
-# Add a task
+# Configure the required API secret once (do not commit it)
+wrangler secret put KAIR_API_TOKEN
+
+# Set ALLOWED_ORIGIN in the Worker environment to your exact frontend origin.
+# Add a task (minimum interval is 60 seconds; HTTPS public DNS hosts only)
 curl -X POST https://kair-os.workers.dev/add \
+  -H "Authorization: Bearer $KAIR_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"name":"my_api","url":"https://api.example.com/health","interval":60}'
 
 # Check status
-curl https://kair-os.workers.dev/status/my_api
+curl -H "Authorization: Bearer $KAIR_API_TOKEN" \
+  https://kair-os.workers.dev/status/my_api
 
 # WebSocket monitoring
-wscat -c wss://kair-os.workers.dev/ws/my_api
+wscat -H "Authorization: Bearer $KAIR_API_TOKEN" \
+  -c wss://kair-os.workers.dev/ws/my_api
 ```
 
 ## Deploy
