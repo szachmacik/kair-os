@@ -416,7 +416,7 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
     }
 
     // Fail closed until the operator configures a Cloudflare Worker secret.
-    if !authorized(&req, &env).await? {
+    if !authorized(&req, &env)? {
         return Response::error("Unauthorized", 401);
     }
 
