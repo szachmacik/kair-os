@@ -334,6 +334,65 @@ impl KairosTask {
     }
 }
 
+// Validate user-supplied task configuration before creating a Durable Object alarm.
+fn validate_task_config(config: &mut TaskConfig) -> std::result::Result<(), String> {
+    let name = config.name.trim();
+    if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("name must be 1-64 ASCII letters, digits, '-' or '_'".into());
+    }
+    config.name = name.to_string();
+
+    if !config.url.starts_with("https://") {
+        return Err("task URL must use HTTPS".into());
+    }
+    let authority = config.url[8..].split('/').next().unwrap_or("");
+    let host = authority.split('@').last().unwrap_or("");
+    if authority.contains('@') || host.is_empty() || host.contains(':') || host.parse::<std::net::IpAddr>().is_ok() {
+        return Err("task URL must use a public DNS hostname without userinfo or a custom port".into());
+    }
+    let host = host.to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || !host.contains('.') {
+        return Err("task URL must target a public hostname".into());
+    }
+
+    config.method = config.method.to_ascii_uppercase();
+    if config.method != "GET" && config.method != "POST" {
+        return Err("only GET and POST methods are supported".into());
+    }
+    if config.headers.as_ref().map(|h| h.len() > 20).unwrap_or(false) {
+        return Err("at most 20 custom headers are allowed".into());
+    }
+    if let Some(headers) = &config.headers {
+        for (key, value) in headers {
+            let key_lower = key.to_ascii_lowercase();
+            if key.is_empty() || key.len() > 80 || key.contains(['\\r', '\\n'])
+                || ["host", "content-length", "connection", "upgrade"].contains(&key_lower.as_str())
+                || value.as_str().map(|v| v.len() > 2048 || v.contains(['\\r', '\\n'])).unwrap_or(true) {
+                return Err("invalid custom header".into());
+            }
+        }
+    }
+    if config.body.as_ref().map(|b| b.to_string().len() > 16_384).unwrap_or(false) {
+        return Err("task body exceeds 16 KiB".into());
+    }
+
+    // Prevent zero-delay / runaway alarms and bound per-task execution frequency.
+    config.min_interval = config.min_interval.clamp(60, 86_400);
+    config.max_interval = config.max_interval.clamp(config.min_interval, 86_400);
+    config.interval = config.interval.clamp(config.min_interval, config.max_interval);
+    Ok(())
+}
+
+fn authorized(req: &Request, env: &Env) -> Result<bool> {
+    let expected = match env.secret("KAIR_API_TOKEN") {
+        Ok(secret) => secret.to_string(),
+        Err(_) => String::new(),
+    };
+    if expected.is_empty() { return Ok(false); }
+    let supplied = req.headers().get("Authorization")?.unwrap_or_default();
+    Ok(supplied == format!("Bearer {}", expected))
+}
+
 // ================================================================
 // ROUTER: Pure native — no external imports
 // ================================================================
@@ -341,20 +400,32 @@ impl KairosTask {
 #[event(fetch)]
 async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let path = req.path();
-    
-    // CORS
+    let allowed_origin = env.var("ALLOWED_ORIGIN").ok().map(|v| v.to_string()).unwrap_or_default();
+    let request_origin = req.headers().get("Origin")?.unwrap_or_default();
+
+    // CORS preflight is unauthenticated, but only for the configured origin.
     if req.method() == Method::Options {
         let mut h = Headers::new();
-        h.set("Access-Control-Allow-Origin", "*")?;
-        h.set("Access-Control-Allow-Methods", "GET,POST,OPTIONS")?;
-        h.set("Access-Control-Allow-Headers", "*")?;
+        if !allowed_origin.is_empty() && request_origin == allowed_origin {
+            h.set("Access-Control-Allow-Origin", &allowed_origin)?;
+            h.set("Vary", "Origin")?;
+            h.set("Access-Control-Allow-Methods", "GET,POST,OPTIONS")?;
+            h.set("Access-Control-Allow-Headers", "Authorization,Content-Type")?;
+        }
         return Ok(Response::empty()?.with_headers(h).with_status(204));
+    }
+
+    // Fail closed until the operator configures a Cloudflare Worker secret.
+    if !authorized(&req, &env)? {
+        return Response::error("Unauthorized", 401);
     }
 
     let response = match path.as_str() {
         // POST /add — register task
         "/add" => {
-            let config: TaskConfig = req.json().await?;
+            if req.method() != Method::Post { return Response::error("Method Not Allowed", 405); }
+            let mut config: TaskConfig = req.json().await?;
+            if let Err(message) = validate_task_config(&mut config) { return Response::error(&message, 400); }
             let ns = env.durable_object("KAIROS_TASK")?;
             let stub = ns.id_from_name(&config.name)?.get_stub()?;
             let body = serde_json::to_string(&config)?;
@@ -368,9 +439,14 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
 
         // POST /bulk-add
         "/bulk-add" => {
+            if req.method() != Method::Post { return Response::error("Method Not Allowed", 405); }
             #[derive(Deserialize)]
             struct BulkAdd { tasks: Vec<TaskConfig> }
-            let bulk: BulkAdd = req.json().await?;
+            let mut bulk: BulkAdd = req.json().await?;
+            if bulk.tasks.is_empty() || bulk.tasks.len() > 12 { return Response::error("bulk-add accepts 1-12 tasks", 400); }
+            for config in &mut bulk.tasks {
+                if let Err(message) = validate_task_config(config) { return Response::error(&message, 400); }
+            }
             let ns = env.durable_object("KAIROS_TASK")?;
             let mut added = 0u32;
             for config in &bulk.tasks {
@@ -388,6 +464,7 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
 
         // GET /status/:name
         _ if path.starts_with("/status/") => {
+            if req.method() != Method::Get { return Response::error("Method Not Allowed", 405); }
             let name = &path[8..];
             let ns = env.durable_object("KAIROS_TASK")?;
             let stub = ns.id_from_name(name)?.get_stub()?;
@@ -396,6 +473,7 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
 
         // GET /history/:name
         _ if path.starts_with("/history/") => {
+            if req.method() != Method::Get { return Response::error("Method Not Allowed", 405); }
             let name = &path[9..];
             let ns = env.durable_object("KAIROS_TASK")?;
             let stub = ns.id_from_name(name)?.get_stub()?;
@@ -404,6 +482,7 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
 
         // POST /stop/:name
         _ if path.starts_with("/stop/") => {
+            if req.method() != Method::Post { return Response::error("Method Not Allowed", 405); }
             let name = &path[6..];
             let ns = env.durable_object("KAIROS_TASK")?;
             let stub = ns.id_from_name(name)?.get_stub()?;
@@ -412,6 +491,9 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
 
         // WebSocket /ws/:name
         _ if path.starts_with("/ws/") => {
+            if req.headers().get("Upgrade")?.unwrap_or_default().to_ascii_lowercase() != "websocket" {
+                return Response::error("WebSocket upgrade required", 400);
+            }
             let name = &path[4..];
             let ns = env.durable_object("KAIROS_TASK")?;
             let stub = ns.id_from_name(name)?.get_stub()?;
@@ -459,9 +541,13 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         }
     };
 
-    // Add CORS headers to all responses
+    // Add CORS only for the explicitly configured origin.
     let mut headers = response.headers().clone();
-    headers.set("Access-Control-Allow-Origin", "*")?;
+    if !allowed_origin.is_empty() && request_origin == allowed_origin {
+        headers.set("Access-Control-Allow-Origin", &allowed_origin)?;
+        headers.set("Vary", "Origin")?;
+        headers.set("Access-Control-Allow-Headers", "Authorization,Content-Type")?;
+    }
     Ok(response.with_headers(headers))
 }
 
